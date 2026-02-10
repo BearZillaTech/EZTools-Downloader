@@ -1,0 +1,24 @@
+# Ignore PowerShell transient files
+*.psd1
+*.psm1
+*.ps1xml
+*.cache
+*.tmp
+
+# Logs
+*.log
+
+# Downloaded EZTools content
+EZTools-Downloads/
+net9/
+*.zip
+
+# VSCode settings
+.vscode/
+
+# Windows junk
+Thumbs.db
+Desktop.ini
+
+# GitHub artifacts
+.DS_Store
