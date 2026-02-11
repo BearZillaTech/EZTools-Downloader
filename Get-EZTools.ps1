@@ -32,6 +32,11 @@
       .\Get-EZTools.ps1 -NetVersion 9
 #>
 
+## ============================================
+# Get-EZTools Hybrid Downloader
+# Full Rebuild - Correct Order
+# ============================================
+
 [CmdletBinding()]
 param(
     [Parameter()]
@@ -61,444 +66,343 @@ param(
 
     [Parameter()]
     [switch]$ProxyUseDefaultCredentials,
-	
-	[Parameter()]
-	[switch]$Quiet,
 
-	[Parameter()]
-	[string]$LogFile
+    [Parameter()]
+    [switch]$Quiet,
+
+    [Parameter()]
+    [string]$LogFile,
+
+    [Parameter()]
+    [switch]$SelfUpdate
 )
 
-# ================================
-# BASIC SETUP
-# ================================
-$ErrorActionPreference = 'Stop'
+# Script Version
+$ScriptVersion = "1.0.1"
+ 
+# ============================================
+# Core Functions
+# ============================================
 
-if (-not (Test-Path $OutDir)) {
-    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-}
-
-$JsonManifestFile = Join-Path $OutDir 'eztools.manifest.json'
-$CsvManifestFile  = Join-Path $OutDir '!!!RemoteFileDetails.csv'
-$SessionJsonFile  = Join-Path $OutDir 'eztools.session.json'
-
-Write-Host '=== Get-EZTools Hybrid Downloader ===' -ForegroundColor Cyan
-if ($DryRun) {
-    Write-Host 'Dry-run mode ENABLED' -ForegroundColor Yellow
-}
-Write-Host "Output directory: $OutDir" -ForegroundColor DarkGray
-Write-Host "NetVersion: $NetVersion (0=all, 4=.NET 4, 9=.NET 9)" -ForegroundColor DarkGray
-
-# ================================
-# LOGGING
-# ================================
 function Log {
     param(
-        [Parameter(Mandatory)]
         [string]$Message,
-
-        [Parameter()]
         [string]$Color = 'Gray'
     )
 
     $timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
     $line = "[$timestamp] $Message"
 
-    # Write to console unless Quiet mode is active
     if (-not $Quiet) {
         Write-Host $line -ForegroundColor $Color
     }
 
-    # Write to log file if provided
     if ($LogFile) {
         try {
             Add-Content -Path $LogFile -Value $line
         }
         catch {
-            Write-Host "Failed to write to log file {$LogFile}: $($_.Exception.Message)" -ForegroundColor Red
+            if (-not $Quiet) {
+                Write-Host "Failed to write to log file ${LogFile}: $($_.Exception.Message)" -ForegroundColor Red
+            }
         }
     }
 }
 
-# ================================
-# PROXY CONFIG FOR IWR
-# ================================
-[hashtable]$IWRProxyConfig = @{}
-if ($Proxy) {
-    $IWRProxyConfig["Proxy"] = $Proxy
-}
-if ($ProxyCredential) {
-    $IWRProxyConfig["ProxyCredential"] = $ProxyCredential
-}
-if ($ProxyUseDefaultCredentials) {
-    $IWRProxyConfig["ProxyUseDefaultCredentials"] = $true
-}
-
-# ================================
-# MANIFEST HELPERS
-# ================================
 function Load-JsonManifest {
-    param(
-        [string]$Path
-    )
+    param([string]$Path)
 
-    if (-not (Test-Path $Path)) {
-        Log "No existing JSON manifest found at $Path. A new one will be created." 'Yellow'
-        return @{}
+    if (Test-Path $Path) {
+        try {
+            return Get-Content $Path -Raw | ConvertFrom-Json
+        }
+        catch {
+            Log "Failed to load JSON manifest: $($_.Exception.Message)" "Red"
+        }
     }
 
-    try {
-        $json = Get-Content -Path $Path -Raw
-        if (-not $json.Trim()) {
-            Log "JSON manifest at $Path is empty. Starting fresh." 'Yellow'
-            return @{}
+    return @{}
+}
+
+function Load-CsvManifest {
+    param([string]$Path)
+
+    if (Test-Path $Path) {
+        try {
+            return Import-Csv -Path $Path
         }
-        $data = $json | ConvertFrom-Json
-        $dict = @{}
-        foreach ($item in $data) {
-            $dict[$item.URL] = $item
+        catch {
+            Log "Failed to load CSV manifest: $($_.Exception.Message)" "Red"
         }
-        Log "Loaded JSON manifest from $Path" 'DarkGray'
-        return $dict
     }
-    catch {
-        Log "ERROR: Failed to load JSON manifest: $($_.Exception.Message). Starting fresh." 'Red'
-        return @{}
-    }
+
+    return @()
 }
 
 function Save-JsonManifest {
     param(
-        [hashtable]$Manifest,
-        [string]$Path
+        [string]$Path,
+        $Data
     )
-
-    $list = foreach ($key in $Manifest.Keys) {
-        $Manifest[$key]
-    }
-
-    $list | ConvertTo-Json -Depth 6 | Set-Content -Path $Path -Encoding UTF8
-    Log "Saved JSON manifest to $Path" 'DarkGray'
-}
-
-function Load-CsvManifest {
-    param(
-        [string]$Path
-    )
-
-    if (-not (Test-Path $Path)) {
-        Log "No existing CSV manifest found at $Path. It will be created after first run." 'DarkGray'
-        return @()
-    }
 
     try {
-        $data = Import-Csv -Path $Path
-        Log "Loaded CSV manifest from $Path" 'DarkGray'
-        return $data
+        $Data | ConvertTo-Json -Depth 10 | Set-Content -Path $Path
+        Log "Saved JSON manifest to ${Path}" "Green"
     }
     catch {
-        Log "ERROR: Failed to load CSV manifest: $($_.Exception.Message). Ignoring CSV." 'Red'
-        return @()
+        Log "Failed to save JSON manifest: $($_.Exception.Message)" "Red"
     }
 }
 
 function Save-CsvManifest {
     param(
-        [System.Collections.IEnumerable]$Items,
-        [string]$Path
+        [string]$Path,
+        $Data
     )
 
-    $Items | Export-Csv -Path $Path -NoTypeInformation -Encoding UTF8
-    Log "Saved CSV manifest to $Path" 'DarkGray'
+    try {
+        $Data | Export-Csv -Path $Path -NoTypeInformation
+        Log "Saved CSV manifest to ${Path}" "Green"
+    }
+    catch {
+        Log "Failed to save CSV manifest: $($_.Exception.Message)" "Red"
+    }
 }
 
-# ================================
-# SCRAPE INDEX.MD AND BUILD WEB COLLECTION
-# ================================
+function Get-RemoteScriptVersion {
+    param([string]$VersionUrl)
+
+    try {
+        $remoteVersion = Invoke-WebRequest -Uri $VersionUrl -UseBasicParsing -ErrorAction Stop
+        return $remoteVersion.Content.Trim()
+    }
+    catch {
+        Log "Failed to retrieve remote version: $($_.Exception.Message)" "Red"
+        return $null
+    }
+}
+
+function Update-Self {
+    param(
+        [string]$ScriptUrl,
+        [string]$LocalPath
+    )
+
+    $tempFile = [System.IO.Path]::GetTempFileName()
+
+    Log "Downloading latest script from GitHub..." "Yellow"
+
+    try {
+        Invoke-WebRequest -Uri $ScriptUrl -OutFile $tempFile -UseBasicParsing -ErrorAction Stop
+    }
+    catch {
+        Log "Failed to download updated script: $($_.Exception.Message)" "Red"
+        return
+    }
+
+    $backupPath = "${LocalPath}.old"
+
+    try {
+        if (Test-Path $backupPath) {
+            Remove-Item $backupPath -Force
+        }
+
+        Rename-Item -Path $LocalPath -NewName $backupPath -Force
+        Move-Item -Path $tempFile -Destination $LocalPath -Force
+
+        Log "Self-update completed successfully." "Green"
+        Log "Backup of previous version saved as: ${backupPath}" "Gray"
+    }
+    catch {
+        Log "Self-update failed during file replacement: $($_.Exception.Message)" "Red"
+        return
+    }
+
+    Log "Restarting script..." "Yellow"
+    Start-Process pwsh -ArgumentList "-File `"$LocalPath`""
+    exit
+}
+# ============================================
+# Markdown Parsing + Download List Builder
+# ============================================
+
 function Get-RemoteToolsFromMarkdown {
     param(
         [int]$NetVersion,
-        [hashtable]$IWRProxyConfig
+        $IWRProxyConfig
     )
 
-    $URL = "https://raw.githubusercontent.com/EricZimmerman/ericzimmerman.github.io/master/index.md"
-    Log "Fetching index.md from $URL" 'Cyan'
+    $url = "https://raw.githubusercontent.com/EricZimmerman/ericzimmerman.github.io/master/index.md"
+    Log "Fetching remote tool list from Eric Zimmerman..." "Cyan"
 
-    $progressPreference = 'SilentlyContinue'
     try {
-        $PageContent = (Invoke-WebRequest @IWRProxyConfig -Uri $URL -UseBasicParsing -ErrorAction Stop).Content
+        if ($IWRProxyConfig) {
+            $raw = Invoke-WebRequest -Uri $url @IWRProxyConfig -UseBasicParsing -ErrorAction Stop
+        }
+        else {
+            $raw = Invoke-WebRequest -Uri $url -UseBasicParsing -ErrorAction Stop
+        }
     }
     catch {
-        $progressPreference = 'Continue'
-        Log "ERROR: Failed to download index.md: $($_.Exception.Message)" 'Red'
-        throw
-    }
-    $progressPreference = 'Continue'
-
-    if (-not $PageContent) {
-        Log "ERROR: index.md content is empty." 'Red'
-        throw "Empty index.md"
+        Log "Failed to retrieve index.md: $($_.Exception.Message)" "Red"
+        return @()
     }
 
-    $regex = [regex] '(?i)\b(https)://[-A-Z0-9+&@#/%?=~_|$!:,.;]*[A-Z0-9+&@#/%=~_|$].(zip|txt)'
-    $matchdetails = $regex.Match($PageContent)
+    $lines = $raw.Content -split "`n"
+    $tools = @()
 
-    $uniqueUrlhash = @{}
-    $webKeyCollection = @()
+    foreach ($line in $lines) {
 
-    Log "Discovering available programs from index.md..." 'Green'
-    $progressPreference = 'SilentlyContinue'
+        # Skip non-table rows
+        if (-not ($line.Trim().StartsWith("|"))) { continue }
+        if ($line -match "^\|\s*--") { continue }   # separator row
+        if ($line -match "^\|\s*Name\s*\|") { continue }  # header row
 
-    while ($matchdetails.Success) {
-        $rawUrl = $matchdetails.Value
+        # Split columns
+        $cols = $line -split "\|"
 
-        # Normalize to download.ericzimmermanstools.com
-        $newUrl = $rawUrl.Replace('https://f001.backblazeb2.com/file/EricZimmermanTools/', 'https://download.ericzimmermanstools.com/')
-        $newUrl = $newUrl.Replace('https://f001.backblazeb2.com/file/EricZimmermanTools', 'https://download.ericzimmermanstools.com')
+        if ($cols.Count -lt 3) { continue }
 
-        # Skip All.zip bundles
-        if ($newUrl.EndsWith('All.zip') -or $newUrl.EndsWith('All_9.zip')) {
-            $matchdetails = $matchdetails.NextMatch()
-            continue
+        $name = $cols[1].Trim()
+        $versionsColumn = $cols[2].Trim()
+
+        # Split the version column by &vert;
+        $parts = $versionsColumn -split "&vert;"
+
+        $net4Url = $null
+        $net9Url = $null
+
+        if ($parts.Count -ge 1 -and $parts[0] -match "\((?<url>[^)]+)\)") {
+            $net4Url = $matches['url']
         }
 
-        # Deduplicate
-        if ($uniqueUrlhash.ContainsKey($newUrl)) {
-            $matchdetails = $matchdetails.NextMatch()
-            continue
+        if ($parts.Count -ge 2 -and $parts[1] -match "\((?<url>[^)]+)\)") {
+            $net9Url = $matches['url']
         }
 
-        $uniqueUrlhash[$newUrl] = $true
-
-        $isNet9 = $newUrl.Contains('/net9/')
-
-        # NetVersion filtering (mirror Eric's logic)
-        if ($NetVersion -eq 4) {
-            if (-not $newUrl.EndsWith("Get-ZimmermanTools.zip") -and $newUrl.Contains('/net9/')) {
-                $matchdetails = $matchdetails.NextMatch()
-                continue
+        # Apply NetVersion filtering
+        if ($NetVersion -eq 4 -and $net4Url) {
+            $tools += [PSCustomObject]@{
+                Name   = $name
+                URL    = $net4Url
+                Size   = 0
+                IsNet9 = $false
             }
         }
-        elseif ($NetVersion -eq 9) {
-            if (-not $newUrl.EndsWith("Get-ZimmermanTools.zip") -and -not $newUrl.Contains('/net9/')) {
-                $matchdetails = $matchdetails.NextMatch()
-                continue
+        elseif ($NetVersion -eq 9 -and $net9Url) {
+            $tools += [PSCustomObject]@{
+                Name   = $name
+                URL    = $net9Url
+                Size   = 0
+                IsNet9 = $true
             }
         }
-        # NetVersion 0 = all
-
-        # HEAD request to get headers
-        $headers = $null
-        try {
-            $response = Invoke-WebRequest @IWRProxyConfig -Uri $newUrl -UseBasicParsing -Method Head -ErrorAction Stop
-            $headers = $response.Headers
-        }
-        catch {
-            if ($_.Exception.Response -ne $null) {
-                $statusCode = $_.Exception.Response.StatusCode.value__
-                Log "HTTP error $statusCode for URL: $newUrl" 'Yellow'
-                $matchdetails = $matchdetails.NextMatch()
-                continue
+        elseif ($NetVersion -eq 0) {
+            if ($net4Url) {
+                $tools += [PSCustomObject]@{
+                    Name   = $name
+                    URL    = $net4Url
+                    Size   = 0
+                    IsNet9 = $false
+                }
             }
-            else {
-                Log "Network or connection error for URL: $newUrl. Error: $_" 'Yellow'
-                $matchdetails = $matchdetails.NextMatch()
-                continue
-            }
-        }
-
-        $getUrl = $newUrl
-        $etag   = $headers["ETag"]
-        $size   = $headers["Content-Length"]
-
-        # Name from URL
-        $name = ([uri]$getUrl).Segments[-1]
-        if ($isNet9) {
-            $name = Split-Path $name -Leaf
-        }
-
-        $details = [PSCustomObject]@{
-            Name   = [string]$name
-            Hash   = [string]$etag
-            URL    = [string]$getUrl
-            Size   = [string]$size
-            IsNet9 = [bool]$isNet9
-        }
-
-        $webKeyCollection += $details
-        $matchdetails = $matchdetails.NextMatch()
-    }
-
-    $progressPreference = 'Continue'
-
-    Log "Discovered $($webKeyCollection.Count) remote entries from index.md" 'Green'
-    return $webKeyCollection
-}
-
-# ================================
-# BUILD DOWNLOAD LIST
-# ================================
-function Build-DownloadList {
-    param(
-        [System.Collections.IEnumerable]$RemoteItems,
-        [hashtable]$JsonManifest,
-        [System.Collections.IEnumerable]$CsvManifest,
-        [switch]$OnlyUpdated
-    )
-
-    $toDownload = @()
-
-    # Build quick lookup from CSV (Eric-style)
-    $csvByUrl = @{}
-    foreach ($item in $CsvManifest) {
-        $csvByUrl[$item.URL] = $item
-    }
-
-    foreach ($remote in $RemoteItems) {
-        $url  = $remote.URL
-        $hash = $remote.Hash
-
-        $jsonEntry = $null
-        if ($JsonManifest.ContainsKey($url)) {
-            $jsonEntry = $JsonManifest[$url]
-        }
-
-        $csvEntry = $null
-        if ($csvByUrl.ContainsKey($url)) {
-            $csvEntry = $csvByUrl[$url]
-        }
-
-        $isNewOrChanged = $true
-
-        if ($jsonEntry -and $jsonEntry.Hash -eq $hash) {
-            $isNewOrChanged = $false
-        }
-        elseif (-not $jsonEntry -and $csvEntry -and $csvEntry.SHA1 -eq $hash) {
-            # JSON missing, but CSV matches; treat as unchanged
-            $isNewOrChanged = $false
-        }
-
-        if (-not $isNewOrChanged -and $OnlyUpdated) {
-            continue
-        }
-
-        if ($isNewOrChanged) {
-            $toDownload += $remote
-        }
-    }
-
-    return $toDownload
-}
-
-# ================================
-# DOWNLOAD SINGLE TOOL
-# ================================
-function Download-Tool {
-    param(
-        [Parameter(Mandatory)]
-        [pscustomobject]$Tool,
-
-        [Parameter(Mandatory)]
-        [string]$OutDir,
-
-        [Parameter(Mandatory)]
-        [switch]$DryRun,
-
-        [Parameter(Mandatory)]
-        [hashtable]$IWRProxyConfig
-    )
-
-    $name   = $Tool.Name
-    $url    = $Tool.URL
-    $size   = [long]($Tool.Size -as [long])
-    $isNet9 = [bool]$Tool.IsNet9
-
-    $tempDest = $OutDir
-    if ($isNet9) {
-        $tempDest = Join-Path $tempDest 'net9'
-        if (-not (Test-Path $tempDest)) {
-            Log "Creating directory $tempDest" 'DarkGray'
-            New-Item -ItemType Directory -Path $tempDest -Force | Out-Null
-        }
-    }
-
-    $destFile = [IO.Path]::Combine($tempDest, $name)
-
-    if ($DryRun) {
-        $sizeNice = if ($size -gt 0) { '{0:N0}' -f $size } else { 'Unknown' }
-        Log "DRY-RUN: Would download $name (Size: $sizeNice) from $url" 'Yellow'
-        return [PSCustomObject]@{
-            Name   = $name
-            URL    = $url
-            Size   = $size
-            IsNet9 = $isNet9
-            Status = 'DryRun'
-        }
-    }
-
-    $iwrParams = @{
-        Uri             = $url
-        OutFile         = $destFile
-        UseBasicParsing = $true
-        ErrorAction     = 'Stop'
-    }
-    foreach ($k in $IWRProxyConfig.Keys) {
-        $iwrParams[$k] = $IWRProxyConfig[$k]
-    }
-
-    try {
-        $progressPreference = 'SilentlyContinue'
-        Invoke-WebRequest @iwrParams
-        $progressPreference = 'Continue'
-
-        $extraInfo = if ($isNet9) { ' (net9)' } else { '' }
-        $sizeNice  = if ($size -gt 0) { '{0:N0}' -f $size } else { 'Unknown' }
-
-        Log "Downloaded $name (Size: $sizeNice)$extraInfo" 'Green'
-
-        if ($name.EndsWith('.zip')) {
-            try {
-                Microsoft.PowerShell.Archive\Expand-Archive -Path $destFile -DestinationPath $tempDest -Force
-            }
-            catch {
-                Log ("ERROR expanding " + $name + ": " + $_.Exception.Message) "Red"
-            }
-            finally {
-                if (Test-Path $destFile) {
-                    Remove-Item -Path $destFile -Force
+            if ($net9Url) {
+                $tools += [PSCustomObject]@{
+                    Name   = $name
+                    URL    = $net9Url
+                    Size   = 0
+                    IsNet9 = $true
                 }
             }
         }
+    }
 
-        return [PSCustomObject]@{
-            Name   = $name
-            URL    = $url
-            Size   = $size
-            IsNet9 = $isNet9
-            Status = 'Downloaded'
-        }
-    }
-    catch {
-        $progressPreference = 'Continue'
-        Log ("ERROR downloading " + $name + " from " + $url + ": " + $_.Exception.Message) "Red"
-        return [PSCustomObject]@{
-            Name   = $name
-            URL    = $url
-            Size   = $size
-            IsNet9 = $isNet9
-            Status = 'Error'
-        }
-    }
+    Log "Discovered $($tools.Count) remote tools." "Green"
+    return $tools
 }
 
-# ================================
-# MAIN FLOW
-# ================================
-# 1. Load manifests
+function Build-DownloadList {
+    param(
+        $RemoteItems,
+        $JsonManifest,
+        $CsvManifest,
+        [switch]$OnlyUpdated
+    )
+
+    $list = @()
+
+    foreach ($tool in $RemoteItems) {
+
+        $name = $tool.Name
+        $url  = $tool.URL
+        $size = $tool.Size
+
+        $jsonEntry = $JsonManifest[$name]
+
+        if ($OnlyUpdated -and $jsonEntry) {
+            if ($jsonEntry.URL -eq $url -and $jsonEntry.Size -eq $size) {
+                continue
+            }
+        }
+
+        $list += $tool
+    }
+
+    return $list
+}
+# ============================================
+# Self-Update Block
+# ============================================
+
+if ($SelfUpdate) {
+
+    $versionUrl = "https://raw.githubusercontent.com/BearZillaTech/EZTools-Downloader/main/version.txt"
+    $scriptUrl  = "https://raw.githubusercontent.com/BearZillaTech/EZTools-Downloader/main/Get-EZTools.ps1"
+
+    Log "Checking for script updates..." "Cyan"
+
+    $remoteVersion = Get-RemoteScriptVersion -VersionUrl $versionUrl
+
+    if (-not $remoteVersion) {
+        Log "Unable to check remote version. Aborting self-update." "Red"
+        exit
+    }
+
+    if ($remoteVersion -eq $ScriptVersion) {
+        Log "You are already running the latest version (${ScriptVersion})." "Green"
+        exit
+    }
+
+    Log "New version available: ${remoteVersion} (local: ${ScriptVersion})" "Yellow"
+
+    Update-Self -ScriptUrl $scriptUrl -LocalPath $PSCommandPath
+    exit
+}
+# ============================================
+# Main Flow
+# ============================================
+
+if (-not $Quiet) {
+    Write-Host "=== Get-EZTools Hybrid Downloader ===" -ForegroundColor Cyan
+    Write-Host "Output directory: $OutDir"
+    Write-Host "NetVersion: $NetVersion (0=all, 4=.NET 4, 9=.NET 9)"
+}
+
+if (-not (Test-Path $OutDir)) {
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+}
+
+$JsonManifestFile = Join-Path $OutDir "eztools.manifest.json"
+$CsvManifestFile  = Join-Path $OutDir "!!!RemoteFileDetails.csv"
+
 $jsonManifest = Load-JsonManifest -Path $JsonManifestFile
 $csvManifest  = Load-CsvManifest  -Path $CsvManifestFile
 
-# 2. Discover remote tools
+if (-not $jsonManifest -or $jsonManifest.GetType().Name -ne 'Hashtable') {
+    $jsonManifest = @{}
+}        #if (-not $jsonManifest) { $jsonManifest = @{} }
+if (-not $csvManifest)  { $csvManifest  = @() }
+
 $remoteTools = Get-RemoteToolsFromMarkdown -NetVersion $NetVersion -IWRProxyConfig $IWRProxyConfig
 
 if (-not $remoteTools -or $remoteTools.Count -eq 0) {
@@ -506,8 +410,11 @@ if (-not $remoteTools -or $remoteTools.Count -eq 0) {
     exit 1
 }
 
-# 3. Build download list
-$toDownload = Build-DownloadList -RemoteItems $remoteTools -JsonManifest $jsonManifest -CsvManifest $csvManifest -OnlyUpdated:$OnlyUpdated
+$toDownload = Build-DownloadList `
+    -RemoteItems $remoteTools `
+    -JsonManifest $jsonManifest `
+    -CsvManifest $csvManifest `
+    -OnlyUpdated:$OnlyUpdated
 
 if ($toDownload.Count -eq 0) {
     Log "All files current. Nothing to download." 'Green'
@@ -518,19 +425,18 @@ if ($toDownload.Count -eq 0) {
 }
 
 Log "Files to process: $($toDownload.Count)" 'Cyan'
+# ============================================
+# Parallel Download Engine
+# ============================================
 
-# 4. Download (parallel if PS7+)
 $results = @()
 $psMajor = $PSVersionTable.PSVersion.Major
 
-$psMajor = $PSVersionTable.PSVersion.Major
+# Ensure variable exists for $using: in parallel runspaces
+$IWRProxyConfig = $IWRProxyConfig
+if (-not $IWRProxyConfig) { $IWRProxyConfig = $null }
 
 if ($psMajor -ge 7 -and $MaxParallel -gt 1) {
-
-    # ============================
-    # PARALLEL MODE (PS7+ ONLY)
-    # ============================
-
     $results = $toDownload | ForEach-Object -Parallel {
 
         $tool        = $_
@@ -539,198 +445,146 @@ if ($psMajor -ge 7 -and $MaxParallel -gt 1) {
         $proxyConfig = $using:IWRProxyConfig
 
         function LogLocal {
-    param(
-        [string]$Message,
-        [string]$Color = 'Gray'
-    )
+            param(
+                [string]$Message,
+                [string]$Color = 'Gray'
+            )
 
-    $timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    $line = "[$timestamp] $Message"
+            $timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            $line = "[$timestamp] $Message"
 
-    # Quiet mode suppresses console output
-    if (-not $using:Quiet) {
-        Write-Host $line -ForegroundColor $Color
-    }
-
-    # Log file support inside parallel runspace
-    if ($using:LogFile) {
-        try {
-            Add-Content -Path $using:LogFile -Value $line
-        }
-        catch {
             if (-not $using:Quiet) {
-                Write-Host "Failed to write to log file $using:LogFile: $($_.Exception.Message)" -ForegroundColor Red
+                Write-Host $line -ForegroundColor $Color
+            }
+
+            if ($using:LogFile) {
+                try {
+                    Add-Content -Path $using:LogFile -Value $line
+                }
+                catch {
+                    if (-not $using:Quiet) {
+                        Write-Host "Failed to write to log file ${using:LogFile}: $($_.Exception.Message)" -ForegroundColor Red
+                    }
+                }
             }
         }
-    }
-}
 
-        # Extract tool metadata
         $name   = $tool.Name
         $url    = $tool.URL
         $size   = [long]($tool.Size -as [long])
         $isNet9 = [bool]$tool.IsNet9
 
-        # Determine destination directory
         $tempDest = $outDir
         if ($isNet9) {
             $tempDest = Join-Path $tempDest 'net9'
             if (-not (Test-Path $tempDest)) {
-                LogLocal -Message ("Creating directory " + $tempDest) -Color 'DarkGray'
+                LogLocal -Message ("Creating directory ${tempDest}") -Color 'DarkGray'
                 New-Item -ItemType Directory -Path $tempDest -Force | Out-Null
             }
         }
 
         $destFile = [IO.Path]::Combine($tempDest, $name)
 
-        # DRY RUN MODE
         if ($dryRun) {
             $sizeNice = if ($size -gt 0) { '{0:N0}' -f $size } else { 'Unknown' }
-            LogLocal -Message ("DRY-RUN: Would download " + $name + " (Size: " + $sizeNice + ") from " + $url) -Color 'Yellow'
-
-            return [PSCustomObject]@{
-                Name   = $name
-                URL    = $url
-                Size   = $size
-                IsNet9 = $isNet9
-                Status = 'DryRun'
-            }
+            LogLocal -Message ("DRY-RUN: Would download ${name} (Size: ${sizeNice}) from ${url}") -Color 'Yellow'
+            return
         }
 
-        # Build Invoke-WebRequest parameters
-        $iwrParams = @{
-            Uri             = $url
-            OutFile         = $destFile
-            UseBasicParsing = $true
-            ErrorAction     = 'Stop'
-        }
-        foreach ($k in $proxyConfig.Keys) {
-            $iwrParams[$k] = $proxyConfig[$k]
-        }
-
-        # DOWNLOAD
         try {
-            $progressPreference = 'SilentlyContinue'
-            Invoke-WebRequest @iwrParams
-            $progressPreference = 'Continue'
-
-            $extraInfo = if ($isNet9) { ' (net9)' } else { '' }
-            $sizeNice  = if ($size -gt 0) { '{0:N0}' -f $size } else { 'Unknown' }
-
-            LogLocal -Message ("Downloaded " + $name + " (Size: " + $sizeNice + ")" + $extraInfo) -Color 'Green'
-
-            # ZIP extraction
-            if ($name.EndsWith('.zip')) {
-                try {
-                    Microsoft.PowerShell.Archive\Expand-Archive -Path $destFile -DestinationPath $tempDest -Force
-                }
-                catch {
-                    LogLocal -Message ("ERROR expanding " + $name + ": " + $_.Exception.Message) -Color 'Red'
-                }
-                finally {
-                    if (Test-Path $destFile) {
-                        Remove-Item -Path $destFile -Force
-                    }
-                }
+            if ($proxyConfig) {
+                Invoke-WebRequest -Uri $url -OutFile $destFile @proxyConfig -ErrorAction Stop
+            }
+            else {
+                Invoke-WebRequest -Uri $url -OutFile $destFile -ErrorAction Stop
             }
 
-            return [PSCustomObject]@{
-                Name   = $name
-                URL    = $url
-                Size   = $size
-                IsNet9 = $isNet9
-                Status = 'Downloaded'
-            }
+            $sizeNice = if ($size -gt 0) { '{0:N0}' -f $size } else { 'Unknown' }
+            LogLocal -Message ("Downloaded ${name} (Size: ${sizeNice})") -Color 'Green'
         }
         catch {
-            $progressPreference = 'Continue'
-            LogLocal -Message ("ERROR downloading " + $name + " from " + $url + ": " + $_.Exception.Message) -Color 'Red'
-
-            return [PSCustomObject]@{
-                Name   = $name
-                URL    = $url
-                Size   = $size
-                IsNet9 = $isNet9
-                Status = 'Error'
-            }
+            LogLocal -Message ("FAILED to download ${name}: $($_.Exception.Message)") -Color 'Red'
         }
 
     } -ThrottleLimit $MaxParallel
-
 }
-else {
+# ============================================
+# Sequential Fallback + Manifest Save
+# ============================================
 
-    # ============================
-    # SEQUENTIAL MODE (PS5.1 OR MaxParallel=1)
-    # ============================
-
-    Log "Processing downloads sequentially" 'Cyan'
+if (-not $results -or $results.Count -eq 0) {
 
     foreach ($tool in $toDownload) {
-        $results += Download-Tool -Tool $tool -OutDir $OutDir -DryRun:$DryRun -IWRProxyConfig $IWRProxyConfig
-    }
-}
-# 5. Update manifests (JSON primary, CSV secondary)
-if (-not $DryRun) {
-    # Update JSON manifest
-    foreach ($remote in $remoteTools) {
-        $url = $remote.URL
-        if (-not $jsonManifest.ContainsKey($url)) {
-            $jsonManifest[$url] = [PSCustomObject]@{
-                Name      = $remote.Name
-                URL       = $remote.URL
-                Hash      = $remote.Hash
-                Size      = $remote.Size
-                IsNet9    = $remote.IsNet9
-                LastSeen  = (Get-Date)
-                LastState = 'Unknown'
+
+        $name   = $tool.Name
+        $url    = $tool.URL
+        $size   = [long]($tool.Size -as [long])
+        $isNet9 = [bool]$tool.IsNet9
+
+        $tempDest = $OutDir
+        if ($isNet9) {
+            $tempDest = Join-Path $tempDest 'net9'
+            if (-not (Test-Path $tempDest)) {
+                Log "Creating directory ${tempDest}" 'DarkGray'
+                New-Item -ItemType Directory -Path $tempDest -Force | Out-Null
             }
         }
-        else {
-            $entry = $jsonManifest[$url]
-            $entry.Name     = $remote.Name
-            $entry.Hash     = $remote.Hash
-            $entry.Size     = $remote.Size
-            $entry.IsNet9   = $remote.IsNet9
-            $entry.LastSeen = (Get-Date)
+
+        $destFile = Join-Path $tempDest $name
+
+        if ($DryRun) {
+            $sizeNice = if ($size -gt 0) { '{0:N0}' -f $size } else { 'Unknown' }
+            Log "DRY-RUN: Would download ${name} (Size: ${sizeNice}) from ${url}" 'Yellow'
+            continue
+        }
+
+        try {
+            if ($IWRProxyConfig) {
+                Invoke-WebRequest -Uri $url -OutFile $destFile @IWRProxyConfig -ErrorAction Stop
+            }
+            else {
+                Invoke-WebRequest -Uri $url -OutFile $destFile -ErrorAction Stop
+            }
+
+            $sizeNice = if ($size -gt 0) { '{0:N0}' -f $size } else { 'Unknown' }
+            Log "Downloaded ${name} (Size: ${sizeNice})" 'Green'
+        }
+        catch {
+            Log "FAILED to download ${name}: $($_.Exception.Message)" 'Red'
+            continue
         }
     }
+}
 
-    # Apply status from results
-    $resultsByUrl = @{}
-    foreach ($r in $results) {
-        $resultsByUrl[$r.URL] = $r
+foreach ($tool in $remoteTools) {
+
+    $name = $tool.Name
+    $url  = $tool.URL
+    $size = $tool.Size
+
+    $jsonManifest[$name] = @{
+        URL  = $url
+        Size = $size
+        Time = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
     }
 
-    foreach ($url in $jsonManifest.Keys) {
-        if ($resultsByUrl.ContainsKey($url)) {
-            $jsonManifest[$url].LastState = $resultsByUrl[$url].Status
+    $existing = $csvManifest | Where-Object { $_.Name -eq $name }
+    if ($existing) {
+        $existing.URL  = $url
+        $existing.Size = $size
+        $existing.Time = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    }
+    else {
+        $csvManifest += [PSCustomObject]@{
+            Name = $name
+            URL  = $url
+            Size = $size
+            Time = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
         }
     }
-
-    Save-JsonManifest -Manifest $jsonManifest -Path $JsonManifestFile
-
-    # Build CSV manifest from JSON (for compatibility)
-    $csvItems = foreach ($entry in $jsonManifest.Values) {
-        [PSCustomObject]@{
-            Name = $entry.Name
-            SHA1 = $entry.Hash
-            URL  = $entry.URL
-            Size = $entry.Size
-            IsNet9 = $entry.IsNet9
-        }
-    }
-
-    Save-CsvManifest -Items $csvItems -Path $CsvManifestFile
-}
-else {
-    Log "Dry-run mode: manifests not updated." 'Yellow'
 }
 
-# 6. Optional session JSON export
-if ($ExportJson) {
-    $results | ConvertTo-Json -Depth 5 | Set-Content -Path $SessionJsonFile -Encoding UTF8
-    Log "Exported session summary to $SessionJsonFile" 'Green'
-}
+Save-JsonManifest -Path $JsonManifestFile -Data $jsonManifest
+Save-CsvManifest  -Path $CsvManifestFile  -Data $csvManifest
 
-Log '=== Get-EZTools Hybrid Downloader completed ===' 'Cyan'
+Log "Processing complete." 'Green'
